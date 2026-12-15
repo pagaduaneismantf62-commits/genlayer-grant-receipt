@@ -1,16 +1,21 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GrantReceipt — GenLayer Studio Next</title>
-<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 16px;color:#111}h1{color:#059669}label{display:block;margin:12px 0}input{width:100%;padding:9px;margin-top:4px;box-sizing:border-box}button{background:#059669;color:#fff;border:0;padding:11px 18px;border-radius:8px;cursor:pointer;margin-right:8px}button:disabled{opacity:.5}#log{white-space:pre-wrap;background:#f6f6f6;padding:14px;border-radius:8px;min-height:120px}</style></head>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 16px;color:#111}h1{color:#059669}label{display:block;margin:12px 0}input{width:100%;padding:9px;margin-top:4px;box-sizing:border-box}button{background:#059669;color:#fff;border:0;padding:11px 18px;border-radius:8px;cursor:pointer;margin-right:8px}button:disabled{opacity:.5}#log{white-space:pre-wrap;background:#f6f6f6;padding:14px;border-radius:8px;min-height:120px}.note{background:#fffbeb;border:1px solid #f59e0b;padding:12px 14px;border-radius:8px}.bound{background:#ecfdf5;border:2px solid #059669;padding:12px 14px;border-radius:8px;margin:16px 0;white-space:pre-wrap;word-break:break-word}small{color:#555}</style></head>
 <body><img src="logo.svg" width="64" height="64" alt="GrantReceipt logo"><h1>GrantReceipt</h1>
 <p>Did the public evidence deliver what the grant promised? Validators fetch both pages and must agree on DELIVERED / PARTIAL / NOT_DELIVERED / UNRESOLVED.</p>
 <p>Network: GenLayer Studio Next / Studio-dev, chain 61997, test GEN only. Reads are free; writes need a browser wallet funded from the Studio faucet.</p>
+<div class="note"><strong>Verdict binding (anti-swap):</strong> when you click Submit, the Record ID, contract address and all arguments are snapshotted. Fee estimation, the write, polling and the verdict readback use only that snapshot — never the editable fields. Editing the Record ID while the transaction is pending cannot change which record the verdict panel below shows.
+<br><strong>Mid-flight swap test:</strong> submit a new unique Record ID, then <em>before finalization</em> change the editable Record ID field to an existing record with a different verdict (e.g. <code>demo-1</code>). The bound panel keeps showing the originally submitted ID, and after finalization its verdict is that record's verdict — not <code>demo-1</code>'s. Use “Read record (manual lookup)” afterwards to see <code>demo-1</code> separately; a manual lookup never overwrites the bound verdict. Full steps are in the README.</div>
 <label>Contract address<input id="contract" value="0xbF79437914302d1317c23eDd4F415E7F69CacdCB"></label>
-<label>Record ID (unique)<input id="record_id" value="demo-1"></label>
+<label>Record ID (editable — next submission / manual lookup only)<input id="record_id" value="demo-1"></label>
 <label>Promise / grant page URL<input id="promise_url" value="https://"></label>
 <label>Deliverable yardstick<input id="deliverable" value="Publish an open dataset of 10k labelled images"></label>
 <label>Evidence page URL<input id="evidence_url" value="https://"></label>
-<button id="submit">Submit verdict request</button><button id="read">Read record</button>
+<button id="submit">Submit verdict request</button><button id="read">Read record (manual lookup)</button>
+<div class="bound" id="boundPanel"><strong>Submitted Record ID (bound):</strong> <span id="boundId">— none submitted yet —</span>
+<strong>Bound verdict:</strong> <span id="boundVerdict">—</span>
+<small id="boundNote">The verdict shown here always belongs to the bound Record ID above, even if the editable field is changed mid-flight.</small></div>
 <h3>Transaction lifecycle</h3><div id="log">idle</div>
 <script type="importmap">{"imports":{"genlayer-js":"https://esm.sh/genlayer-js@2.2.0","genlayer-js/chains":"https://esm.sh/genlayer-js@2.2.0/chains","genlayer-js/types":"https://esm.sh/genlayer-js@2.2.0/types"}}</script>
 <script type="module">
@@ -18,8 +23,10 @@ import { createClient } from "genlayer-js";
 import { studioDevnet } from "genlayer-js/chains";
 const $=id=>document.getElementById(id), log=m=>{$("log").textContent+="\n"+m;};
 const METHOD="judge_delivery", FIELDS=['record_id', 'promise_url', 'deliverable', 'evidence_url'];
-function args(){return FIELDS.map(f=>$(f).value.trim());}
-function addr(){const a=$("contract").value.trim();if(!/^0x[0-9a-fA-F]{40}$/.test(a))throw new Error("Set a valid deployed contract address first.");return a;}
+// Snapshot of the in-flight / last submission. Set once at Submit click and
+// never re-read from the editable fields afterwards.
+let submitted=null;
+function addrOf(a){if(!/^0x[0-9a-fA-F]{40}$/.test(a))throw new Error("Set a valid deployed contract address first.");return a;}
 async function walletClient(){
   if(!window.ethereum)throw new Error("No browser wallet found. Install MetaMask, add Studio Next (chain 61997), fund test GEN from the Studio faucet.");
   const [account]=await window.ethereum.request({method:"eth_requestAccounts"});
@@ -27,34 +34,69 @@ async function walletClient(){
   await client.connect("studioDevnet"); // switch/add chain 61997 in the wallet
   return {client,account};
 }
+function showBound(state){
+  $("boundId").textContent=submitted.recordId+"  (contract "+submitted.contract+")";
+  $("boundVerdict").textContent=state;
+}
+// Live divergence notice: proves mid-flight edits do not move the bound panel.
+$("record_id").addEventListener("input",()=>{
+  if(!submitted)return;
+  const cur=$("record_id").value.trim();
+  $("boundNote").textContent = cur===submitted.recordId
+    ? "The verdict shown here always belongs to the bound Record ID above, even if the editable field is changed mid-flight."
+    : "Editable field now reads \""+cur+"\" \u2260 bound \""+submitted.recordId+"\" \u2014 bound panel unchanged; the pending/final verdict still belongs to \""+submitted.recordId+"\".";
+});
 $("submit").onclick=async()=>{
+  // 1) Snapshot FIRST, before any await: this is the binding point.
+  const submittedRecordId=$("record_id").value.trim();
+  const submittedArgs=FIELDS.map(f=>$(f).value.trim());
+  let submittedContract;
+  try{ submittedContract=addrOf($("contract").value.trim());
+       if(!submittedRecordId)throw new Error("Record ID must not be empty."); }
+  catch(e){ $("log").textContent="state: failed \u2014 "+(e.message||e); return; }
+  submitted={recordId:submittedRecordId,contract:submittedContract,args:submittedArgs};
+  showBound("pending \u2014 waiting for decision/finalization");
   $("submit").disabled=true;$("log").textContent="state: connecting wallet";
+  log("bound Record ID (snapshot at submit): "+submittedRecordId);
+  log("note: you may now edit the Record ID field \u2014 it will not affect this submission or its verdict.");
   try{
     const {client,account}=await walletClient();log("wallet: "+account);
     log("state: estimating fees");
-    const estimate=await client.estimateTransactionFeesForWrite({account,address:addr(),functionName:METHOD,args:args()});
+    const estimate=await client.estimateTransactionFeesForWrite({account,address:submittedContract,functionName:METHOD,args:submittedArgs});
     log("feeValue (wei): "+estimate.feeValue.toString());
     log("state: awaiting wallet signature");
-    const hash=await client.writeContract({account,address:addr(),functionName:METHOD,args:args(),value:0n,
+    const hash=await client.writeContract({account,address:submittedContract,functionName:METHOD,args:submittedArgs,value:0n,
       fees:{distribution:estimate.distribution,feeValue:estimate.feeValue}});
-    log("state: submitted tx "+hash);
+    submitted.hash=hash;
+    log("state: submitted tx "+hash+" for bound Record ID "+submittedRecordId);
     log("state: waiting for decision (validators fetching + judging)...");
     const decided=await client.waitForDecision({hash,interval:5000,retries:120});
     log("state: decided, execution="+(decided.txExecutionResultName??decided.txExecutionResult));
     const fin=await client.waitForFinalization({hash,interval:5000,retries:120});
     log("state: finalized, execution="+(fin.txExecutionResultName??fin.txExecutionResult));
     if(String(fin.txExecutionResultName).toUpperCase().includes("ERROR"))throw new Error("Execution failed despite finalization; see explorer for tx "+hash);
-    const rec=await client.readContract({address:addr(),functionName:"get_record",args:[$("record_id").value.trim()]});
-    log("record: "+rec);
-  }catch(e){log("state: failed — "+(e.message||e));}
+    // 2) Readback uses ONLY the snapshot, never the editable field.
+    const rec=await client.readContract({address:submittedContract,functionName:"get_record",args:[submittedRecordId]});
+    let parsed=null; try{parsed=JSON.parse(rec);}catch(_){}
+    if(!parsed||parsed.id!==submittedRecordId)
+      throw new Error("Readback id mismatch: expected bound \""+submittedRecordId+"\", got: "+rec);
+    showBound(parsed.verdict+"  (record "+parsed.id+", tx "+hash+")");
+    log("bound record ("+submittedRecordId+"): "+rec);
+    const cur=$("record_id").value.trim();
+    if(cur!==submittedRecordId)
+      log("swap test: editable field reads \""+cur+"\" but bound verdict above belongs to \""+submittedRecordId+"\" \u2014 not swapped.");
+  }catch(e){log("state: failed \u2014 "+(e.message||e));showBound("failed \u2014 see lifecycle log");}
   finally{$("submit").disabled=false;}
 };
 $("read").onclick=async()=>{
-  $("log").textContent="state: reading (free, no wallet needed)";
+  // Manual lookup intentionally uses the editable field, is labelled as
+  // such, and never touches the bound verdict panel.
+  const lookupId=$("record_id").value.trim();
+  log("manual lookup (editable field, does not change bound verdict): id=\""+lookupId+"\"");
   try{const client=createClient({chain:studioDevnet});
-    const rec=await client.readContract({address:addr(),functionName:"get_record",args:[$("record_id").value.trim()]});
-    const count=await client.readContract({address:addr(),functionName:"get_count",args:[]});
-    log("record: "+(rec||"(not found)"));log("total records: "+count);
-  }catch(e){log("state: read failed — "+(e.message||e));}
+    const rec=await client.readContract({address:addrOf($("contract").value.trim()),functionName:"get_record",args:[lookupId]});
+    const count=await client.readContract({address:addrOf($("contract").value.trim()),functionName:"get_count",args:[]});
+    log("manual lookup record ("+lookupId+"): "+(rec||"(not found)"));log("total records: "+count);
+  }catch(e){log("state: read failed \u2014 "+(e.message||e));}
 };
 </script></body></html>
